@@ -84,7 +84,7 @@
     <p>Fluorescence Image Analyzer</p>
   </div>
   <div style="margin-left:12px">
-    <div class="badge">browser edition</div>
+    <div class="badge">browser edition · v1.1</div>
   </div>
   <div style="margin-left:auto;font-size:11px;opacity:0.6;text-align:right">
     No installation · No data upload<br>All processing in your browser
@@ -114,7 +114,10 @@
       <div class="card-title">Signal channel</div>
       <div class="param-row"><span class="param-label">Channel</span><span class="param-val" id="ch-val">green</span></div>
       <input type="range" id="ch" min="0" max="2" value="1" step="1">
-      <div class="hint">0 = red · 1 = green (CellMask) · 2 = blue (DAPI)</div>
+      <div class="hint">0 = red · 1 = green (e.g. phalloidin) · 2 = blue</div>
+      <div class="param-row"><span class="param-label">Nuclear channel</span><span class="param-val" id="nch-val">blue</span></div>
+      <input type="range" id="nch" min="0" max="2" value="2" step="1">
+      <div class="hint">Channel used to segment nuclei (DAPI/Hoechst = blue)</div>
     </div>
 
     <div class="card">
@@ -131,11 +134,16 @@
       <div class="card-title">Region geometry</div>
       <div class="param-row"><span class="param-label">Ring width (px)</span><span class="param-val" id="ring-val">8</span></div>
       <input type="range" id="ring" min="2" max="30" value="8" step="1">
-      <div class="hint">Membrane proxy thickness</div>
+      <div class="hint">Inner cortical band, measured inward from the cell boundary</div>
 
-      <div class="param-row"><span class="param-label">Cell dilation (px)</span><span class="param-val" id="dil-val">18</span></div>
-      <input type="range" id="dil" min="5" max="60" value="18" step="1">
-      <div class="hint">Cell proxy expansion from nucleus</div>
+      <div class="param-row"><span class="param-label">Cell threshold factor</span><span class="param-val" id="cellf-val">0.50</span></div>
+      <input type="range" id="cellf" min="0.2" max="1.5" value="0.5" step="0.05">
+      <div class="hint">Cell foreground = signal &gt; factor &times; Otsu(signal)</div>
+
+      <div class="param-row"><span class="param-label">Max cell reach (px)</span><span class="param-val" id="reach-val">150</span></div>
+      <input type="range" id="reach" min="20" max="400" value="150" step="5">
+      <div class="hint">Geodesic growth limit from each nucleus</div>
+      <label style="font-size:12px;display:block;margin-bottom:8px"><input type="checkbox" id="xborder" checked> Exclude cells touching image border</label>
     </div>
 
     <button class="btn btn-primary" id="runBtn" onclick="runAnalysis()" disabled>Analyze image</button>
@@ -190,13 +198,18 @@
 </div>
 
 <footer>
-  F-AI browser edition &mdash; all image processing runs locally in your browser. No images are uploaded or stored anywhere.
-  &nbsp;|&nbsp; Built on classical image analysis (Otsu segmentation, rolling-ball background subtraction, dilation-based cell proxy).
-  &nbsp;|&nbsp; For full pipeline with Cellpose deep learning, see the <a href="#">Python desktop version</a>.
+  F-AI browser edition v1.1 &mdash; all image processing runs locally in your browser. No images are uploaded or stored anywhere.
+  &nbsp;|&nbsp; Classical, deterministic image analysis (minimum-filter background subtraction, Otsu thresholding, seeded geodesic cell growth); no machine-learning model is used in the browser edition.
 </footer>
 
 <script>
-const state = { imgData:null, width:0, height:0, cells:[], nucleusMask:null, ringMask:null, cytoMask:null, cellMask:null, currentView:'original', fileName:'' };
+// F-AI browser edition v1.1
+// Changes vs v1.0 (see CHANGELOG): nuclei are segmented on the nuclear (DAPI) channel; cell bodies are
+// segmented on the signal channel and assigned to nuclei by seeded geodesic growth; the membrane/cortex
+// ring is an INNER band of the cell mask; cytoplasm = cell - nucleus - ring; ratios are reported as NA
+// (not 1) when the cytoplasmic compartment is empty or at background; border-touching cells are excluded.
+const FAI_VERSION = 'F-AI v1.1';
+const state = { imgData:null, width:0, height:0, cells:[], nucleusMask:null, ringMask:null, cytoMask:null, cellMask:null, currentView:'original', fileName:'', params:{} };
 const LOC = { membrane:1.4, nuclear:1.5, mito_tex:0.32, uncertain:0.55 };
 
 function param(id, dispId, fmt) {
@@ -206,8 +219,10 @@ function param(id, dispId, fmt) {
 param('thr','thr-val',v=>v===0?'auto':v+'%');
 param('minarea','minarea-val',v=>v+'');
 param('ring','ring-val',v=>v+'');
-param('dil','dil-val',v=>v+'');
+param('reach','reach-val',v=>v+'');
+param('cellf','cellf-val',v=>v.toFixed(2));
 param('ch','ch-val',v=>['red','green','blue'][v]);
+param('nch','nch-val',v=>['red','green','blue'][v]);
 
 const dz=document.getElementById('dropzone');
 dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('drag');});
@@ -257,16 +272,9 @@ function setView(v) {
   else if(v==='overlay') drawOverlay();
   else drawHeatmap();
 }
-
-function showOriginal(){
-  const canvas=document.getElementById('mainCanvas');
-  canvas.getContext('2d').putImageData(state.imgData,0,0);
-}
-
-function prog(pct,msg){
-  document.getElementById('prog-fill').style.width=pct+'%';
-  document.getElementById('prog-text').textContent=msg;
-}
+function showOriginal(){ document.getElementById('mainCanvas').getContext('2d').putImageData(state.imgData,0,0); }
+function prog(pct,msg){ document.getElementById('prog-fill').style.width=pct+'%'; document.getElementById('prog-text').textContent=msg; }
+function sleep(ms){return new Promise(r=>setTimeout(r,ms));}
 
 async function runAnalysis() {
   if(!state.imgData) return;
@@ -274,40 +282,58 @@ async function runAnalysis() {
   document.getElementById('metrics-card').style.display='none';
   document.getElementById('table-card').style.display='none';
   state.cells=[];
-
-  const chIdx=parseInt(document.getElementById('ch').value);
-  const ringW=parseInt(document.getElementById('ring').value);
-  const dilW=parseInt(document.getElementById('dil').value);
-  const minArea=parseInt(document.getElementById('minarea').value);
-  const thrPct=parseInt(document.getElementById('thr').value);
+  const P={
+    signalCh:parseInt(document.getElementById('ch').value),
+    nucCh:parseInt(document.getElementById('nch').value),
+    ringW:parseInt(document.getElementById('ring').value),
+    reach:parseInt(document.getElementById('reach').value),
+    minArea:parseInt(document.getElementById('minarea').value),
+    thrPct:parseInt(document.getElementById('thr').value),
+    cellFactor:parseFloat(document.getElementById('cellf').value),
+    excludeBorder:document.getElementById('xborder').checked
+  };
+  state.params=P;
   const w=state.width,h=state.height;
 
-  await sleep(10); prog(10,'Extracting signal channel...');
-  const signal=extractChannel(state.imgData,chIdx);
-  const gray=extractGray(state.imgData);
+  await sleep(10); prog(10,'Extracting channels...');
+  const signal=extractChannel(state.imgData,P.signalCh);
+  const nucRaw=extractChannel(state.imgData,P.nucCh);
 
-  await sleep(10); prog(20,'Background subtraction...');
+  await sleep(10); prog(20,'Background subtraction (minimum filter)...');
   const bgR=Math.max(20,Math.round(Math.min(w,h)*0.1));
   const sigBG=bgSubtract(signal,w,h,bgR);
-  const grayBG=bgSubtract(gray,w,h,bgR);
+  const nucBG=bgSubtract(nucRaw,w,h,bgR);
 
-  await sleep(10); prog(35,'Otsu thresholding...');
-  const thr=thrPct>0?thrPct/100:otsu(grayBG);
-  const bin=grayBG.map(v=>v>thr?1:0);
-  const cleaned=removeSmall(bin,w,h,minArea);
-
-  await sleep(10); prog(50,'Labeling nuclei...');
+  await sleep(10); prog(35,'Nuclei: Otsu on nuclear channel...');
+  const nucS=boxBlur(nucBG,w,h,1);
+  const thr=P.thrPct>0?P.thrPct/100:otsu(nucS);
+  let nbin=nucS.map(v=>v>thr?1:0);
+  nbin=fillHoles(nbin,w,h);
+  const cleaned=removeSmall(nbin,w,h,P.minArea);
   const {labels,nLabels}=ccLabel(cleaned,w,h);
   state.nucleusMask=labels;
-
   if(nLabels===0){prog(100,'No nuclei detected — lower the threshold or reduce min area');document.getElementById('runBtn').disabled=false;return;}
 
-  await sleep(10); prog(65,'Building cell regions...');
-  const {cellMask,ringMask,cytoMask}=buildRegions(labels,nLabels,w,h,ringW,dilW);
+  await sleep(10); prog(50,'Cell bodies: threshold on signal channel...');
+  const sigS=boxBlur(sigBG,w,h,2);
+  const cthr=otsu(sigS)*P.cellFactor;
+  let fg=new Uint8Array(w*h);
+  for(let i=0;i<w*h;i++) fg[i]=(sigS[i]>cthr||labels[i]>0)?1:0;
+  fg=fillHoles(fg,w,h);
+
+  await sleep(10); prog(62,'Assigning cell pixels to nuclei (seeded geodesic growth)...');
+  let cellMask=seededGrowth(labels,fg,w,h,P.reach);
+  if(P.excludeBorder) cellMask=dropBorderLabels(cellMask,w,h);
+  const nm=new Int32Array(w*h);
+  for(let i=0;i<w*h;i++) nm[i]=(labels[i]>0&&cellMask[i]===labels[i])?labels[i]:0;
+  state.nucleusMask=nm;
+
+  await sleep(10); prog(72,'Inner membrane ring and cytoplasm...');
+  const {ringMask,cytoMask}=buildCompartments(cellMask,nm,w,h,P.ringW);
   state.cellMask=cellMask;state.ringMask=ringMask;state.cytoMask=cytoMask;
 
-  await sleep(10); prog(80,'Extracting features...');
-  state.cells=extractFeatures(labels,ringMask,cytoMask,cellMask,sigBG,nLabels,w,h);
+  await sleep(10); prog(82,'Extracting features...');
+  state.cells=extractFeatures(nm,ringMask,cytoMask,cellMask,sigBG,nLabels,w,h);
 
   prog(92,'Classifying localization...');
   state.cells.forEach(c=>{const r=classifyLoc(c);c.localization=r.cls;c.confidence=r.conf;});
@@ -319,23 +345,12 @@ async function runAnalysis() {
   setView('overlay');
 }
 
-function sleep(ms){return new Promise(r=>setTimeout(r,ms));}
-
-function extractChannel(id,ch){
-  const d=id.data,n=state.width*state.height,out=new Float32Array(n);
-  for(let i=0;i<n;i++) out[i]=d[i*4+ch]/255;
-  return out;
-}
-function extractGray(id){
-  const d=id.data,n=state.width*state.height,out=new Float32Array(n);
-  for(let i=0;i<n;i++) out[i]=(0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2])/255;
-  return out;
-}
+function extractChannel(id,ch){ const d=id.data,n=state.width*state.height,out=new Float32Array(n); for(let i=0;i<n;i++) out[i]=d[i*4+ch]/255; return out; }
 function bgSubtract(arr,w,h,r){
   const bg=boxMin(arr,w,h,r);
   const out=new Float32Array(arr.length);
-  for(let i=0;i<arr.length;i++) out[i]=Math.max(0,arr[i]-bg[i]);
-  let hi=0; for(let i=0;i<Math.min(out.length,50000);i++) if(out[i]>hi) hi=out[i];
+  let hi=0;
+  for(let i=0;i<arr.length;i++){ out[i]=Math.max(0,arr[i]-bg[i]); if(out[i]>hi) hi=out[i]; }
   if(hi>0) for(let i=0;i<out.length;i++) out[i]/=hi;
   return out;
 }
@@ -351,6 +366,13 @@ function boxMin(arr,w,h,r){
     res[y*w+x]=mn;
   }
   return res;
+}
+function boxBlur(src,w,h,r){
+  if(r<1) return Float32Array.from(src);
+  const tmp=new Float32Array(w*h),out=new Float32Array(w*h);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){ let s=0,c=0; for(let k=-r;k<=r;k++){const xx=x+k; if(xx>=0&&xx<w){s+=src[y*w+xx];c++;}} tmp[y*w+x]=s/c; }
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){ let s=0,c=0; for(let k=-r;k<=r;k++){const yy=y+k; if(yy>=0&&yy<h){s+=tmp[yy*w+x];c++;}} out[y*w+x]=s/c; }
+  return out;
 }
 function otsu(px){
   const hist=new Array(256).fill(0),n=px.length;
@@ -379,77 +401,97 @@ function ccLabel(bin,w,h){
     cur++;const q=[s];labels[s]=cur;let head=0;
     while(head<q.length){
       const idx=q[head++],y=Math.floor(idx/w),x=idx%w;
-      const nb=[];
-      if(y>0)nb.push(idx-w);if(y<h-1)nb.push(idx+w);
-      if(x>0)nb.push(idx-1);if(x<w-1)nb.push(idx+1);
-      for(const n of nb) if(bin[n]&&!labels[n]){labels[n]=cur;q.push(n);}
+      if(y>0&&bin[idx-w]&&!labels[idx-w]){labels[idx-w]=cur;q.push(idx-w);}
+      if(y<h-1&&bin[idx+w]&&!labels[idx+w]){labels[idx+w]=cur;q.push(idx+w);}
+      if(x>0&&bin[idx-1]&&!labels[idx-1]){labels[idx-1]=cur;q.push(idx-1);}
+      if(x<w-1&&bin[idx+1]&&!labels[idx+1]){labels[idx+1]=cur;q.push(idx+1);}
     }
   }
   return{labels,nLabels:cur};
 }
-function buildRegions(nm,nL,w,h,rW,dW){
-  const nb=nm.map(l=>l>0?1:0);
-  const dil=dilate(nb,w,h,dW+rW);
-  const ringOuter=dilate(nb,w,h,rW);
-  const cents=[];
-  for(let l=1;l<=nL;l++){
-    let sy=0,sx=0,cnt=0;
-    for(let i=0;i<nm.length;i++) if(nm[i]===l){sy+=Math.floor(i/w);sx+=i%w;cnt++;}
-    cents.push(cnt>0?[sy/cnt,sx/cnt]:[0,0]);
-  }
-  const cellMask=new Int32Array(w*h),ringMask=new Int32Array(w*h),cytoMask=new Int32Array(w*h);
-  for(let i=0;i<w*h;i++){
-    if(!dil[i]) continue;
-    const y=Math.floor(i/w),x=i%w;
-    let best=0,bd=Infinity;
-    for(let l=0;l<nL;l++){const d=(y-cents[l][0])**2+(x-cents[l][1])**2;if(d<bd){bd=d;best=l+1;}}
-    if(best>0) cellMask[i]=best;
-  }
-  for(let i=0;i<w*h;i++){
-    if(!cellMask[i]||nm[i]>0) continue;
-    const l=cellMask[i];
-    if(ringOuter[i]) ringMask[i]=l; else cytoMask[i]=l;
-  }
-  return{cellMask,ringMask,cytoMask};
+function fillHoles(bin,w,h){
+  const vis=new Uint8Array(w*h),q=[];
+  const push=p=>{if(!bin[p]&&!vis[p]){vis[p]=1;q.push(p);}};
+  for(let x=0;x<w;x++){push(x);push((h-1)*w+x);}
+  for(let y=0;y<h;y++){push(y*w);push(y*w+w-1);}
+  for(let k=0;k<q.length;k++){const p=q[k],x=p%w,y=(p/w)|0;
+    if(x>0)push(p-1); if(x<w-1)push(p+1); if(y>0)push(p-w); if(y<h-1)push(p+w);}
+  const out=new Uint8Array(w*h); for(let i=0;i<w*h;i++) out[i]=(bin[i]||!vis[i])?1:0; return out;
 }
-function dilate(bin,w,h,r){
-  const res=new Uint8Array(w*h),r2=r*r;
-  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-    if(!bin[y*w+x]) continue;
-    const y0=Math.max(0,y-r),y1=Math.min(h-1,y+r),x0=Math.max(0,x-r),x1=Math.min(w-1,x+r);
-    for(let dy=y0;dy<=y1;dy++) for(let dx=x0;dx<=x1;dx++) if((dy-y)**2+(dx-x)**2<=r2) res[dy*w+dx]=1;
+// Multi-source BFS from nuclei through foreground pixels: each foreground pixel is assigned to the
+// nucleus with the shortest geodesic (in-mask) path, up to `reach` px (geodesic Voronoi partition).
+function seededGrowth(nuc,fg,w,h,reach){
+  const lab=new Int32Array(w*h),dist=new Int32Array(w*h).fill(-1);
+  let q=[];
+  for(let i=0;i<w*h;i++) if(nuc[i]>0){lab[i]=nuc[i];dist[i]=0;q.push(i);}
+  for(let k=0;k<q.length;k++){
+    const p=q[k],x=p%w,y=(p/w)|0,d=dist[p];
+    if(d>=reach) continue;
+    const nb=[];
+    if(x>0)nb.push(p-1); if(x<w-1)nb.push(p+1); if(y>0)nb.push(p-w); if(y<h-1)nb.push(p+w);
+    for(const n of nb){ if(fg[n]&&dist[n]<0){dist[n]=d+1;lab[n]=lab[p];q.push(n);} }
   }
-  return res;
+  return lab;
+}
+function dropBorderLabels(lab,w,h){
+  const bad=new Set();
+  for(let x=0;x<w;x++){if(lab[x])bad.add(lab[x]); if(lab[(h-1)*w+x])bad.add(lab[(h-1)*w+x]);}
+  for(let y=0;y<h;y++){if(lab[y*w])bad.add(lab[y*w]); if(lab[y*w+w-1])bad.add(lab[y*w+w-1]);}
+  return lab.map(l=>bad.has(l)?0:l);
+}
+// Inner ring = cell pixels within ringW px (city-block distance) of the cell boundary, excluding nucleus.
+function buildCompartments(cell,nm,w,h,ringW){
+  const d=new Int32Array(w*h).fill(-1),q=[];
+  for(let i=0;i<w*h;i++){
+    const l=cell[i]; if(!l) continue;
+    const x=i%w,y=(i/w)|0;
+    if(x===0||y===0||x===w-1||y===h-1||cell[i-1]!==l||cell[i+1]!==l||cell[i-w]!==l||cell[i+w]!==l){d[i]=1;q.push(i);}
+  }
+  for(let k=0;k<q.length;k++){
+    const p=q[k],x=p%w,y=(p/w)|0,l=cell[p];
+    if(d[p]>=ringW) continue;
+    const nb=[];
+    if(x>0)nb.push(p-1); if(x<w-1)nb.push(p+1); if(y>0)nb.push(p-w); if(y<h-1)nb.push(p+w);
+    for(const n of nb) if(cell[n]===l&&d[n]<0){d[n]=d[p]+1;q.push(n);}
+  }
+  const ringMask=new Int32Array(w*h),cytoMask=new Int32Array(w*h);
+  for(let i=0;i<w*h;i++){
+    const l=cell[i]; if(!l||nm[i]>0) continue;
+    if(d[i]>0&&d[i]<=ringW) ringMask[i]=l; else cytoMask[i]=l;
+  }
+  return{ringMask,cytoMask};
 }
 function extractFeatures(nm,rm,cm,cellM,sig,nL,w,h){
-  const nuc={s:new Float64Array(nL+1),c:new Int32Array(nL+1)};
-  const ring={s:new Float64Array(nL+1),c:new Int32Array(nL+1)};
-  const cyto={s:new Float64Array(nL+1),c:new Int32Array(nL+1)};
+  const S=()=>({s:new Float64Array(nL+1),c:new Int32Array(nL+1)});
+  const nuc=S(),ring=S(),cyto=S(),cell=S();
+  const sx=new Float64Array(nL+1),sy=new Float64Array(nL+1);
   let bgS=0,bgC=0;
   for(let i=0;i<w*h;i++){
-    const l=nm[i],rl=rm[i],cl=cm[i];
-    if(l>0){nuc.s[l]+=sig[i];nuc.c[l]++;}
-    else if(rl>0){ring.s[rl]+=sig[i];ring.c[rl]++;}
-    else if(cl>0){cyto.s[cl]+=sig[i];cyto.c[cl]++;}
+    const cl=cellM[i];
+    if(cl>0){cell.s[cl]+=sig[i];cell.c[cl]++;sx[cl]+=i%w;sy[cl]+=(i/w)|0;}
     else{bgS+=sig[i];bgC++;}
+    if(nm[i]>0){nuc.s[nm[i]]+=sig[i];nuc.c[nm[i]]++;}
+    else if(rm[i]>0){ring.s[rm[i]]+=sig[i];ring.c[rm[i]]++;}
+    else if(cm[i]>0){cyto.s[cm[i]]+=sig[i];cyto.c[cm[i]]++;}
   }
   const bgMean=bgC>0?bgS/bgC:0;
   const cells=[];
   for(let l=1;l<=nL;l++){
-    if(!nuc.c[l]||!cyto.c[l]) continue;
-    const nucM=nuc.s[l]/nuc.c[l],cytoM=cyto.s[l]/cyto.c[l];
-    const ringM=ring.c[l]>0?ring.s[l]/ring.c[l]:nucM;
-    let sy=0,sx=0;
-    for(let i=0;i<w*h;i++) if(nm[i]===l){sy+=Math.floor(i/w);sx+=i%w;}
-    const cy=sy/nuc.c[l],cx=sx/nuc.c[l];
-    const cytoVals=[];
-    for(let i=0;i<w*h;i++) if(cm[i]===l) cytoVals.push(sig[i]);
-    const std=cytoVals.length>1?Math.sqrt(cytoVals.reduce((s,v)=>(s+(v-cytoM)**2),0)/cytoVals.length):0;
-    cells.push({label:l,centX:Math.round(cx),centY:Math.round(cy),areaPx:nuc.c[l]+ring.c[l]+cyto.c[l],nucM,ringM,cytoM,bgMean,mcRatio:cytoM>0.001?ringM/cytoM:1,ncRatio:cytoM>0.001?nucM/cytoM:1,cytoStd:std,localization:'',confidence:0});
+    if(!cell.c[l]||!nuc.c[l]) continue;
+    const nucM=nuc.s[l]/nuc.c[l];
+    const ringM=ring.c[l]>0?ring.s[l]/ring.c[l]:NaN;
+    const cytoM=cyto.c[l]>0?cyto.s[l]/cyto.c[l]:NaN;
+    const valid=cyto.c[l]>=20&&cytoM>0.001;
+    const cytoVals=[]; for(let i=0;i<w*h;i++) if(cm[i]===l) cytoVals.push(sig[i]);
+    const std=cytoVals.length>1?Math.sqrt(cytoVals.reduce((s,v)=>(s+(v-cytoM)**2),0)/cytoVals.length):NaN;
+    cells.push({label:l,centX:Math.round(sx[l]/cell.c[l]),centY:Math.round(sy[l]/cell.c[l]),
+      areaPx:cell.c[l],nucAreaPx:nuc.c[l],ringAreaPx:ring.c[l],cytoAreaPx:cyto.c[l],
+      nucM,ringM,cytoM,bgMean,mcRatio:valid?ringM/cytoM:NaN,ncRatio:valid?nucM/cytoM:NaN,cytoStd:std,localization:'',confidence:0});
   }
   return cells;
 }
 function classifyLoc(c){
+  if(!isFinite(c.mcRatio)||!isFinite(c.ncRatio)) return{cls:'uncertain',conf:0};
   const sig=x=>1/(1+Math.exp(-x));
   const sc={};
   sc.plasma_membrane=sig((c.mcRatio-LOC.membrane)*3)*0.8+Math.max(0,(c.mcRatio-1)/1)*0.2;
@@ -462,20 +504,21 @@ function classifyLoc(c){
   if(best[1]<LOC.uncertain) return{cls:'uncertain',conf:best[1]};
   return{cls:best[0],conf:best[1]};
 }
+function median(arr){ const a=arr.filter(v=>isFinite(v)).sort((x,y)=>x-y); if(!a.length) return NaN; const m=a.length>>1; return a.length%2?a[m]:(a[m-1]+a[m])/2; }
+const fmt=(v,d)=>isFinite(v)?v.toFixed(d):'NA';
 function renderResults(){
   const cells=state.cells;
   if(!cells.length) return;
-  const mcs=cells.map(c=>c.mcRatio).sort((a,b)=>a-b);
-  const ncs=cells.map(c=>c.ncRatio).sort((a,b)=>a-b);
-  const mMC=mcs[Math.floor(mcs.length/2)],mNC=ncs[Math.floor(ncs.length/2)];
   document.getElementById('m-cells').textContent=cells.length;
-  document.getElementById('m-mc').textContent=mMC.toFixed(3);
-  document.getElementById('m-nc').textContent=mNC.toFixed(3);
+  document.getElementById('m-mc').textContent=fmt(median(cells.map(c=>c.mcRatio)),3);
+  document.getElementById('m-nc').textContent=fmt(median(cells.map(c=>c.ncRatio)),3);
   const lc={};cells.forEach(c=>lc[c.localization]=(lc[c.localization]||0)+1);
   document.getElementById('loc-summary').textContent=Object.entries(lc).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${k.replace(/_/g,' ')}: ${v} cells (${Math.round(v/cells.length*100)}%)`).join(' · ');
-  document.getElementById('cell-tbody').innerHTML=cells.map(c=>`<tr><td>${c.label}</td><td>${c.areaPx}</td><td>${c.ringM.toFixed(4)}</td><td>${c.cytoM.toFixed(4)}</td><td style="font-weight:500">${c.mcRatio.toFixed(3)}</td><td>${c.ncRatio.toFixed(3)}</td><td><span class="badge-loc bl-${c.localization}">${c.localization.replace(/_/g,' ')}</span></td><td>${(c.confidence*100).toFixed(0)}%</td></tr>`).join('');
+  document.getElementById('cell-tbody').innerHTML=cells.map(c=>`<tr><td>${c.label}</td><td>${c.areaPx}</td><td>${fmt(c.ringM,4)}</td><td>${fmt(c.cytoM,4)}</td><td style="font-weight:500">${fmt(c.mcRatio,3)}</td><td>${fmt(c.ncRatio,3)}</td><td><span class="badge-loc bl-${c.localization}">${c.localization.replace(/_/g,' ')}</span></td><td>${(c.confidence*100).toFixed(0)}%</td></tr>`).join('');
   const warns=[];
   if(cells.length<5) warns.push('Fewer than 5 cells detected — results are preliminary. Lower the minimum area or threshold.');
+  const na=cells.filter(c=>!isFinite(c.mcRatio)).length;
+  if(na) warns.push(`${na} cell(s) have no measurable cytoplasmic compartment; their ratios are reported as NA.`);
   document.getElementById('warnings').innerHTML=warns.map(w=>`<div class="warn">${w}</div>`).join('');
   document.getElementById('metrics-card').style.display='block';
   document.getElementById('table-card').style.display='block';
@@ -483,19 +526,23 @@ function renderResults(){
 function drawOverlay(){
   const canvas=document.getElementById('mainCanvas'),ctx=canvas.getContext('2d');
   const data=new Uint8ClampedArray(state.imgData.data);
-  const w=state.width;
-  for(let i=0;i<w*state.height;i++){
-    const p=i*4;
-    if(state.nucleusMask[i]>0){data[p]=0;data[p+1]=220;data[p+2]=220;data[p+3]=200;}
-    else if(state.ringMask[i]>0){data[p]=Math.min(255,data[p]+80);data[p+1]=Math.min(255,data[p+1]+80);data[p+2]=0;data[p+3]=210;}
+  const w=state.width,h=state.height,cm=state.cellMask,nm=state.nucleusMask;
+  for(let i=0;i<w*h;i++){
+    const p=i*4,x=i%w,y=(i/w)|0;
+    if(state.ringMask[i]>0){data[p]=Math.min(255,data[p]+90);data[p+1]=Math.min(255,data[p+1]+90);data[p+2]=0;}
+    const l=cm[i];
+    if(l&&(x===0||y===0||x===w-1||y===h-1||cm[i-1]!==l||cm[i+1]!==l||cm[i-w]!==l||cm[i+w]!==l)){data[p]=255;data[p+1]=255;data[p+2]=255;}
+    const n=nm[i];
+    if(n&&(nm[i-1]!==n||nm[i+1]!==n||nm[i-w]!==n||nm[i+w]!==n)){data[p]=255;data[p+1]=0;data[p+2]=255;}
   }
-  ctx.putImageData(new ImageData(data,w,state.height),0,0);
+  ctx.putImageData(new ImageData(data,w,h),0,0);
 }
 function drawHeatmap(){
   if(!state.cells.length){showOriginal();return;}
   const w=state.width,h=state.height,img=new ImageData(w,h);
-  const mcs=state.cells.map(c=>c.mcRatio),mn=Math.min(...mcs),mx=Math.max(...mcs),rng=Math.max(mx-mn,0.01);
-  const mcMap={};state.cells.forEach(c=>mcMap[c.label]=(c.mcRatio-mn)/rng);
+  const mcs=state.cells.map(c=>c.mcRatio).filter(isFinite);
+  const mn=Math.min(...mcs),mx=Math.max(...mcs),rng=Math.max(mx-mn,0.01);
+  const mcMap={};state.cells.forEach(c=>{if(isFinite(c.mcRatio)) mcMap[c.label]=(c.mcRatio-mn)/rng;});
   const od=state.imgData.data;
   for(let i=0;i<w*h;i++){
     const p=i*4,l=state.cellMask?state.cellMask[i]:0;
@@ -513,13 +560,15 @@ function drawHeatmap(){
 }
 function exportCSV(){
   if(!state.cells.length) return;
-  const hdr='cell_index,area_px,centroid_x,centroid_y,nucleus_mean,ring_mean,cyto_mean,bg_mean,mc_ratio,nc_ratio,localization,confidence_pct\n';
-  const rows=state.cells.map(c=>[c.label,c.areaPx,c.centX,c.centY,c.nucM.toFixed(5),c.ringM.toFixed(5),c.cytoM.toFixed(5),c.bgMean.toFixed(5),c.mcRatio.toFixed(5),c.ncRatio.toFixed(5),c.localization,(c.confidence*100).toFixed(1)].join(',')).join('\n');
+  const P=state.params;
+  const hdr='cell_index,area_px,nucleus_area_px,ring_area_px,cyto_area_px,centroid_x,centroid_y,nucleus_mean,ring_mean,cyto_mean,bg_mean,mc_ratio,nc_ratio,localization,confidence_pct,version,signal_ch,nuclear_ch,ring_px,reach_px,min_nucleus_px,cell_thr_factor\n';
+  const rows=state.cells.map(c=>[c.label,c.areaPx,c.nucAreaPx,c.ringAreaPx,c.cytoAreaPx,c.centX,c.centY,fmt(c.nucM,5),fmt(c.ringM,5),fmt(c.cytoM,5),fmt(c.bgMean,5),fmt(c.mcRatio,5),fmt(c.ncRatio,5),c.localization,(c.confidence*100).toFixed(1),FAI_VERSION,P.signalCh,P.nucCh,P.ringW,P.reach,P.minArea,P.cellFactor].join(',')).join('\n');
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([hdr+rows],{type:'text/csv'}));
   a.download='FAI_'+state.fileName.replace(/\.[^.]+$/,'')+'_results.csv';
   a.click();
 }
+
 </script>
 </body>
 </html>
